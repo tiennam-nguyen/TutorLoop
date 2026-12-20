@@ -3,6 +3,10 @@ name: CI
 on:
   pull_request:
   push:
+    branches-ignore:
+      - main
+      - tutorloop-mvp
+  workflow_call:
 
 permissions:
   contents: read

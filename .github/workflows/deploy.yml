@@ -1,0 +1,164 @@
+name: Build and Deploy (Azure)
+
+on:
+  push:
+    branches:
+      - main
+      - tutorloop-mvp
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Optional existing GHCR tag to deploy (leave empty to test, build, and deploy current commit)"
+        required: false
+        default: ""
+
+concurrency:
+  group: deploy-azure-test
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    if: ${{ inputs.image_tag == '' }}
+    uses: ./.github/workflows/ci.yml
+
+  build-and-push:
+    if: ${{ inputs.image_tag == '' && github.repository == 'tiennam-nguyen/TutorLoop' }}
+    needs: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        service:
+          - api
+          - worker
+          - web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set image tag
+        id: meta
+        run: |
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${GITHUB_SHA::12}"
+          echo "owner=${OWNER_LOWER}" >> "${GITHUB_OUTPUT}"
+          echo "tag=sha-${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.service }} image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/${{ matrix.service }}/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/tutorloop-${{ matrix.service }}:${{ steps.meta.outputs.tag }}
+            ghcr.io/${{ steps.meta.outputs.owner }}/tutorloop-${{ matrix.service }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  deploy:
+    if: ${{ always() && github.repository == 'tiennam-nguyen/TutorLoop' && (inputs.image_tag != '' || needs.build-and-push.result == 'success') }}
+    needs:
+      - ci
+      - build-and-push
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Resolve deploy tag
+        id: tag
+        run: |
+          if [[ -n "${{ inputs.image_tag }}" ]]; then
+            TAG="${{ inputs.image_tag }}"
+          else
+            TAG="sha-${GITHUB_SHA::12}"
+          fi
+          echo "value=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Log in to Azure via OIDC (no static credentials or SSH keys)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sync deploy manifests and trigger VM deploy via Azure Run Command
+        env:
+          IMAGE_TAG: ${{ steps.tag.outputs.value }}
+          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+          VM_NAME: ${{ vars.AZURE_VM_NAME }}
+        run: |
+          set -euo pipefail
+          COMPOSE_B64="$(base64 -w 0 deploy/docker-compose.prod.yml)"
+          CADDY_B64="$(base64 -w 0 deploy/Caddyfile)"
+          DEPLOY_B64="$(base64 -w 0 deploy/deploy.sh)"
+          BACKUP_B64="$(base64 -w 0 deploy/backup-db.sh)"
+
+          cat > /tmp/remote-deploy.sh <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mkdir -p /opt/tutorloop
+          echo '${COMPOSE_B64}' | base64 -d > /opt/tutorloop/docker-compose.prod.yml
+          echo '${CADDY_B64}' | base64 -d > /opt/tutorloop/Caddyfile
+          echo '${DEPLOY_B64}' | base64 -d > /opt/tutorloop/deploy.sh
+          echo '${BACKUP_B64}' | base64 -d > /opt/tutorloop/backup-db.sh
+          chmod 644 /opt/tutorloop/docker-compose.prod.yml /opt/tutorloop/Caddyfile
+          chmod 755 /opt/tutorloop/deploy.sh /opt/tutorloop/backup-db.sh
+          /opt/tutorloop/deploy.sh '${IMAGE_TAG}'
+          EOF
+
+          RESULT="$(az vm run-command invoke \
+            --resource-group "${RG}" \
+            --name "${VM_NAME}" \
+            --command-id RunShellScript \
+            --scripts @/tmp/remote-deploy.sh \
+            --query 'value[0].message' -o tsv)"
+
+          echo "${RESULT}"
+          if ! grep -Fq "DEPLOY_SUCCESS_TAG=${IMAGE_TAG}" <<< "${RESULT}"; then
+            echo "ERROR: Remote deployment did not confirm DEPLOY_SUCCESS_TAG=${IMAGE_TAG}." >&2
+            exit 1
+          fi
+
+      - name: External HTTPS health check
+        env:
+          APP_DOMAIN: ${{ vars.APP_DOMAIN }}
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 5 --retry-delay 5 --max-time 15 "https://${APP_DOMAIN}/" >/dev/null
+          API_CODE="$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' "https://${APP_DOMAIN}/api/v1/me")"
+          echo "External check: GET https://${APP_DOMAIN}/ -> 200, GET /api/v1/me -> ${API_CODE}"
+          if [[ "${API_CODE}" != "401" ]]; then
+            echo "ERROR: Expected HTTP 401 from unauthenticated /api/v1/me, got ${API_CODE}." >&2
+            exit 1
+          fi

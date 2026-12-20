@@ -1,0 +1,35 @@
+{
+	email {$ACME_EMAIL}
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>headers>Cookie delete
+				request>headers>Authorization delete
+				request>uri query {
+					delete
+				}
+				resp_headers>Set-Cookie delete
+			}
+		}
+	}
+
+	# Keep API private on the Docker internal network; browser reaches /api/* through Next.js proxy.
+	reverse_proxy web:3000 {
+		flush_interval -1
+	}
+}
