@@ -31,7 +31,7 @@ compose() {
 }
 
 echo "[deploy] Pulling images for tag=${IMAGE_TAG}..."
-compose pull api worker web caddy
+compose pull --quiet api worker web caddy
 
 echo "[deploy] Validating Caddyfile..."
 docker run --rm \

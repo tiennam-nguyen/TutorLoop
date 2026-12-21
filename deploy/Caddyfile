@@ -20,9 +20,7 @@
 			fields {
 				request>headers>Cookie delete
 				request>headers>Authorization delete
-				request>uri query {
-					delete
-				}
+				request>uri regexp "\?.*$" ""
 				resp_headers>Set-Cookie delete
 			}
 		}
